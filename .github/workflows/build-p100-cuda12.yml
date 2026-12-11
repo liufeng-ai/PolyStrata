@@ -1,0 +1,101 @@
+# Build the PolyStrata strata-poly engine for Tesla P100 (sm_60) on Windows, entirely in GitHub Actions.
+# Result: a downloadable artifact = the same CUDA12 engine package the project publishes for Pascal/Volta,
+#         built from source with CUDA 12.9, archs include sm_60, min driver 576.02 (works with 576.57).
+#
+# HOW TO USE (see github-build/README.md for the full walkthrough):
+#   1. Fork https://github.com/simplexai-labs/PolyStrata (or push this repo's code into your own GitHub repo).
+#   2. Put this file at .github/workflows/build-p100-cuda12.yml in that repo.
+#   3. Actions tab -> "Build P100 CUDA12 engine" -> Run workflow.
+#   4. When it finishes, download the "strata-poly-engine-win-cuda12-sm60" artifact (a zip).
+
+name: Build P100 CUDA12 engine
+
+on:
+  workflow_dispatch:   # manual button only; no scheduled or push triggers
+  push:
+    tags:
+      - 'p100-build-*'  # optional: pushing a tag like p100-build-1 also starts it
+
+jobs:
+  build:
+    name: strata-poly Windows CUDA 12.9 sm_60
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The packaging script needs cl.exe on PATH and Python 3.10+ (it uses PEP 604 type hints).
+      # GitHub's windows-2022 has VS 2022 Enterprise, but the script only searches BuildTools/Community,
+      # so we inject the x64 Native Tools environment here -- then the script's `which("cl")` succeeds.
+      - name: Set up MSVC x64 build environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Ensure py -3 launcher works
+        shell: pwsh
+        run: |
+          $ok = $true
+          try { py -3 --version 2>&1 | Out-Null } catch { $ok = $false }
+          if (-not $ok -or $LASTEXITCODE -ne 0) {
+            echo "py launcher missing; adding py.cmd shim to PATH"
+            "$PWD\.github\py-shim" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            echo "py -3 launcher OK"
+          }
+
+      - name: Install CUDA Toolkit 12.9.2
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: '12.9.2'
+          method: local
+
+      - name: Verify toolchain (nvcc / cl / cmake / ninja / python)
+        shell: cmd
+        run: |
+          echo CUDA_PATH=%CUDA_PATH%
+          "%CUDA_PATH%\bin\nvcc.exe" --version
+          where cl
+          cmake --version
+          ninja --version
+          py -3 --version
+
+      - name: Build CUDA12 engine (archs include sm_60)
+        shell: cmd
+        env:
+          # The official packaging script. Variant "cuda12" = CUDA 12.9,
+          # archs 60;61;70;75;80;86;120;89, -DSTRATA_EXPERIMENTAL_SM60=ON, min driver 576.02.
+          # COMMIT: Actions checkout is a shallow clone; pass the full sha explicitly so the
+          #         script's build-id check never fails on git metadata.
+          BUILD_JOBS: '4'
+          COMMIT: ${{ github.sha }}
+        run: |
+          py -3 tools\packaging\build_cuda_windows.py cuda12
+
+      - name: Locate built package
+        id: locate
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem -Path . -Directory -Filter "*-windows-x86_64-cuda-cuda12" -Recurse | Select-Object -First 1
+          if (-not $dir) { throw "built engine folder not found" }
+          "path=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Get-ChildItem -LiteralPath $dir.FullName | ForEach-Object { "$($_.Name)  $($_.Length) bytes" }
+          Get-Content -LiteralPath (Join-Path $dir.FullName "BUILD.json")
+
+      - name: Upload engine package
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-poly-engine-win-cuda12-sm60
+          path: ${{ steps.locate.outputs.path }}
+          if-no-files-found: error
+          retention-days: 90
