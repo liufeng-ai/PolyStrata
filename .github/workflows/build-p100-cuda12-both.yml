@@ -39,6 +39,23 @@ jobs:
         with:
           persist-credentials: false
 
+      # q4_lite build fix: qsa_pattn.cu is an OPTIONAL sm_60 tester kernel (off by default at runtime,
+      # via STRATA_PATTN_SM60 env). It hardcodes flash_next head geometry (HD=256, G=12) in a static_assert,
+      # which fails for q4_lite (n_head/n_head_kv = 16/2 = 8). Force STRATA_PATTN_BUILT 0 so this file
+      # compiles its stub (functions return false -> the usual attention path is used). No functional loss.
+      - name: Patch qsa_pattn.cu for q4_lite (disable flash_next-only sm60 kernel)
+        shell: pwsh
+        run: |
+          $f = "engine\src\kernels\cuda\qsa_pattn.cu"
+          $txt = Get-Content -Raw $f
+          $old = '#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)'
+          $new = '#if 0  /* patched: qsa_pattn sm60 kernel is flash_next-only (HD=256,G=12); disabled for q4_lite */'
+          if (-not $txt.Contains($old)) { throw "patch target not found in $f" }
+          $txt = $txt.Replace($old, $new)
+          Set-Content -NoNewline -Path $f -Value $txt
+          Write-Output "patched $f : STRATA_PATTN_BUILT forced to 0"
+          Select-String -Path $f -Pattern 'patched: qsa_pattn' | Select-Object -First 1 | ForEach-Object { $_.Line }
+
       - name: Set up MSVC x64 build environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
