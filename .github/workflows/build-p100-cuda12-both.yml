@@ -1,27 +1,25 @@
 # Build the PolyStrata strata-poly engine for Tesla P100 (sm_60) on Windows, entirely in GitHub Actions.
-# ONE artifact containing TWO engines:
-#   flash_next/  -> Qwen3.8-Flash-Next (default geometry: n_embd 2560, n_ff 640)
-#   q4_lite/     -> Qwen4-35B-A3B      (-DSTRATA_GEOMETRY=q4_lite: n_embd 2048, n_ff 512)
+# QWEN4-35B-A3B ONLY (q4_lite geometry). The flash_next engine was built and downloaded separately.
 #
-# WHY TWO BINARIES: kCompiledGeometry is a compile-time constant. One binary is compiled for exactly one
-#   geometry and refuses a GGUF of another shape at load. Official design: one engine component per shape.
+# WHY q4_lite: kCompiledGeometry is a compile-time constant. Qwen4-35B-A3B needs n_embd=2048 / n_ff=512,
+#   which is the "q4_lite" geometry header. The default flash_next (2560/640) is rejected at model load.
 #
-# WHY MATRIX (two separate jobs): the previous single-job/two-sequential-builds version ran out of resources
-#   during the 2nd build (native_mmvq.cu compiles 8 architectures and is memory/disk heavy). Each matrix job
-#   gets a FRESH windows-2022 runner with the full ~14 GB disk and 7 GB RAM.
+# WHY ARCHS='60' (the main fix for the build failure):
+#   The previous run failed in "compute_89.cudafe1.cpp" while compiling native_mmvq.cu. The build script
+#   turns the LAST entry of ARCHS into PTX as well, so '60;89' meant 60-real + 89-real + 89-virtual.
+#   A P100 only needs sm_60. Setting '60' gives 60-real + 60-virtual and removes the compute_89
+#   translation unit entirely -- the one that was failing. Widen this only if you need other GPUs.
 #
-# WHY ARCHS='60;89': only the P100 (sm_60) is targeted, plus sm_89 PTX as a forward-compatible fallback.
-#   The default '60;61;70;75;80;86;120;89' compiles every CUDA file 8 times. Cutting to 2 targets removes
-#   most of the compile load that caused the failure. If you later need other cards, widen this list.
+# BUILD_JOBS='1': one nvcc at a time, lowest peak RAM/VRAM during template-heavy native_mmvq.cu.
 #
 # HOW TO USE:
 #   1. Put this file at .github/workflows/build-p100-cuda12.yml
 #   2. Actions -> "Build P100 CUDA12 engine" -> Run workflow
-#   3. Download artifact "strata-poly-engine-win-cuda12-sm60-both"; it has flash_next/ and q4_lite/.
-#   4. Copy q4_lite/strata.exe over your polystrata-back engine as strata-poly.exe.
+#   3. Download artifact "strata-poly-engine-win-cuda12-sm60-q4lite".
+#   4. Copy strata.exe over your polystrata-back engine as strata-poly.exe.
 #      Verify: `strata-poly.exe --geometry` prints "q4_lite".
 
-name: Build P100 CUDA12 engine
+name: Build P100 CUDA12 engine (Qwen4 q4_lite)
 
 on:
   workflow_dispatch:
@@ -31,17 +29,9 @@ on:
 
 jobs:
   build:
-    name: strata-poly CUDA12 sm_60 - ${{ matrix.shape }}
+    name: strata-poly CUDA12 sm_60 - q4_lite
     runs-on: windows-2022
     timeout-minutes: 180
-    strategy:
-      fail-fast: false   # let the flash build finish even if q4 fails, so we can compare logs
-      matrix:
-        include:
-          - shape: flash_next
-            cmake_extra: -DSTRATA_GEOMETRY=flash_next
-          - shape: q4_lite
-            cmake_extra: -DSTRATA_GEOMETRY=q4_lite
 
     steps:
       - name: Checkout source
@@ -92,60 +82,47 @@ jobs:
         shell: pwsh
         run: Get-PSDrive C | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
 
-      - name: Build engine (${{ matrix.shape }})
-        shell: cmd
+      - name: Build q4_lite engine
+        shell: pwsh
         env:
-          BUILD_JOBS: '2'                       # lower peak RAM: each nvcc instantiates a big CUDA file
-          OUT: out-${{ matrix.shape }}          # separate output dir per geometry
+          BUILD_JOBS: '1'                       # lowest peak memory for native_mmvq.cu
+          OUT: out-q4lite
           COMMIT: ${{ github.sha }}
-          ARCHS: '60;89'                        # P100 native + sm_89 PTX fallback; was 8 architectures
-          STRATA_CMAKE_EXTRA: ${{ matrix.cmake_extra }}
+          ARCHS: '60'                           # sm_60 only; skips the failing compute_89 unit
+          STRATA_CMAKE_EXTRA: -DSTRATA_GEOMETRY=q4_lite
         run: |
-          py -3 tools\packaging\build_cuda_windows.py cuda12
+          $ErrorActionPreference = 'Continue'
+          py -3 tools\packaging\build_cuda_windows.py cuda12 2>&1 | Tee-Object -FilePath build-q4lite.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Write-Output "=== build FAILED (exit $rc). Real error lines: ==="
+            Select-String -Path build-q4lite.log -Pattern 'error:','fatal','out of memory','No space left','C[0-9]{4}','nvcc fatal' | Select-Object -First 40 | ForEach-Object { $_.Line }
+          }
+          exit $rc
 
-      - name: Verify geometry (${{ matrix.shape }})
+      - name: Verify geometry
         shell: pwsh
         run: |
-          $d = Get-ChildItem -Path "out-${{ matrix.shape }}" -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
-          if (-not $d) { throw "engine package not found for ${{ matrix.shape }}" }
+          $d = Get-ChildItem -Path "out-q4lite" -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
+          if (-not $d) { throw "q4_lite engine package not found" }
           $exe = Join-Path $d.FullName "strata.exe"
           $g = (& $exe --geometry 2>$null | Select-Object -First 1).Trim()
-          Write-Output "${{ matrix.shape }} engine reports --geometry = '$g'"
-          if ($g -ne "${{ matrix.shape }}") { throw "geometry mismatch: expected ${{ matrix.shape }}, got '$g'" }
+          Write-Output "engine reports --geometry = '$g'"
+          if ($g -ne "q4_lite") { throw "geometry mismatch: expected q4_lite, got '$g'" }
 
-      - name: Upload engine (${{ matrix.shape }})
+      - name: Upload q4_lite engine
         uses: actions/upload-artifact@v4
         with:
-          name: eng-${{ matrix.shape }}
-          path: out-${{ matrix.shape }}
+          name: strata-poly-engine-win-cuda12-sm60-q4lite
+          path: out-q4lite
           if-no-files-found: error
           retention-days: 90
 
-  assemble:
-    name: Assemble both engines into one artifact
-    needs: build
-    runs-on: windows-2022
-    steps:
-      - name: Download both engines
-        uses: actions/download-artifact@v4
-        with:
-          pattern: eng-*
-          path: downloaded
-
-      - name: Stage
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "stage-both\flash_next" | Out-Null
-          New-Item -ItemType Directory -Force -Path "stage-both\q4_lite" | Out-Null
-          Copy-Item -Path "downloaded\eng-flash_next\*" -Destination "stage-both\flash_next" -Recurse -Force
-          Copy-Item -Path "downloaded\eng-q4_lite\*"    -Destination "stage-both\q4_lite"    -Recurse -Force
-          Write-Output "=== staged files ==="
-          Get-ChildItem -Path stage-both -Recurse -File | ForEach-Object { "$($_.FullName)  $($_.Length) bytes" }
-
-      - name: Upload combined engine packages
+      - name: Upload build log (for diagnosis)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: strata-poly-engine-win-cuda12-sm60-both
-          path: stage-both
-          if-no-files-found: error
-          retention-days: 90
+          name: build-q4lite-log
+          path: build-q4lite.log
+          if-no-files-found: ignore
+          retention-days: 30
