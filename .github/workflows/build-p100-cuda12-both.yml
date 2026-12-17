@@ -1,25 +1,24 @@
-# Build the PolyStrata strata-poly engine for Tesla P100 (sm_60) on Windows, entirely in GitHub Actions.
-# QWEN4-35B-A3B ONLY (q4_lite geometry). The flash_next engine was built and downloaded separately.
+# Build the genuine PolyStrata `strata-poly` engine for Tesla P100 (sm_60) on Windows, in GitHub Actions.
+# Result: an artifact containing strata-poly.exe, which reads GGUFs directly via --model and supports
+#         ANY quantization (Q4_K_XL, Q6_K, IQ3_XXS, IQ3_S, ...) with runtime geometry from the GGUF.
 #
-# WHY q4_lite: kCompiledGeometry is a compile-time constant. Qwen4-35B-A3B needs n_embd=2048 / n_ff=512,
-#   which is the "q4_lite" geometry header. The default flash_next (2560/640) is rejected at model load.
+# WHY THE OLD BUILDS WERE WRONG:
+#   STRATA_GEOMETRY / qsa_pattn patches / pack+trunk+profile were all for the OTHER engine (`strata`,
+#   the pack-based one in src/program/generate.cpp). `strata-poly` (src/poly/main.cpp) reads geometry
+#   from the GGUF at runtime (Qwen4::load_geometry -> shape_i(metadata)) and never touches
+#   kCompiledGeometry, so ONE binary runs both Qwen4-35B and Qwen3.8-Flash-Next.
 #
-# WHY ARCHS='60' (the main fix for the build failure):
-#   The previous run failed in "compute_89.cudafe1.cpp" while compiling native_mmvq.cu. The build script
-#   turns the LAST entry of ARCHS into PTX as well, so '60;89' meant 60-real + 89-real + 89-virtual.
-#   A P100 only needs sm_60. Setting '60' gives 60-real + 60-virtual and removes the compute_89
-#   translation unit entirely -- the one that was failing. Widen this only if you need other GPUs.
+# WHAT WE PATCH (build_cuda_windows.py) — the stock script only builds/packages `strata`:
+#   1. engine_targets() -> ["strata-poly"]
+#   2. staging copies strata-poly.exe (not strata.exe)
+#   3. package_engine.py gets --entrypoint strata-poly.exe
+# The patch asserts each anchor is unique; if upstream changes it fails loudly instead of shipping
+# the wrong engine.
 #
-# BUILD_JOBS='1': one nvcc at a time, lowest peak RAM/VRAM during template-heavy native_mmvq.cu.
-#
-# HOW TO USE:
-#   1. Put this file at .github/workflows/build-p100-cuda12.yml
-#   2. Actions -> "Build P100 CUDA12 engine" -> Run workflow
-#   3. Download artifact "strata-poly-engine-win-cuda12-sm60-q4lite".
-#   4. Copy strata.exe over your polystrata-back engine as strata-poly.exe.
-#      Verify: `strata-poly.exe --geometry` prints "q4_lite".
+# ARCHS='60' keeps only sm_60 (machine code + PTX): a P100 needs nothing else, and it removes the
+# heaviest cross-arch CUDA compile units. BUILD_JOBS='2' caps nvcc peak RAM on the 7 GB runner.
 
-name: Build P100 CUDA12 engine (Qwen4 q4_lite)
+name: Build P100 CUDA12 engine (strata-poly, --model GGUF reader)
 
 on:
   workflow_dispatch:
@@ -29,32 +28,15 @@ on:
 
 jobs:
   build:
-    name: strata-poly CUDA12 sm_60 - q4_lite
+    name: strata-poly Windows CUDA 12.9 sm_60
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: 360
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      # q4_lite build fix: qsa_pattn.cu is an OPTIONAL sm_60 tester kernel (off by default at runtime,
-      # via STRATA_PATTN_SM60 env). It hardcodes flash_next head geometry (HD=256, G=12) in a static_assert,
-      # which fails for q4_lite (n_head/n_head_kv = 16/2 = 8). Force STRATA_PATTN_BUILT 0 so this file
-      # compiles its stub (functions return false -> the usual attention path is used). No functional loss.
-      - name: Patch qsa_pattn.cu for q4_lite (disable flash_next-only sm60 kernel)
-        shell: pwsh
-        run: |
-          $f = "engine\src\kernels\cuda\qsa_pattn.cu"
-          $txt = Get-Content -Raw $f
-          $old = '#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)'
-          $new = '#if 0  /* patched: qsa_pattn sm60 kernel is flash_next-only (HD=256,G=12); disabled for q4_lite */'
-          if (-not $txt.Contains($old)) { throw "patch target not found in $f" }
-          $txt = $txt.Replace($old, $new)
-          Set-Content -NoNewline -Path $f -Value $txt
-          Write-Output "patched $f : STRATA_PATTN_BUILT forced to 0"
-          Select-String -Path $f -Pattern 'patched: qsa_pattn' | Select-Object -First 1 | ForEach-Object { $_.Line }
 
       - name: Set up MSVC x64 build environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -75,7 +57,7 @@ jobs:
             echo "py launcher missing; adding py.cmd shim to PATH"
             "$PWD\.github\py-shim" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           } else {
-            echo "py launcher OK"
+            echo "py -3 launcher OK"
           }
 
       - name: Install CUDA Toolkit 12.9.2
@@ -95,51 +77,77 @@ jobs:
           ninja --version
           py -3 --version
 
-      - name: Show free disk space
-        shell: pwsh
-        run: Get-PSDrive C | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+      # Turn the stock `strata` packaging script into a `strata-poly` one.
+      # Run under bash so a Python heredoc works; setup-python puts `python` on PATH.
+      - name: Patch build script to build and package strata-poly
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("tools/packaging/build_cuda_windows.py")
+          t = p.read_text()
 
-      - name: Build q4_lite engine
-        shell: pwsh
+          # 1) force the strata-poly target (leave the rest of the function unreachable)
+          assert t.count("def engine_targets(") == 1, "engine_targets def not unique"
+          i = t.index("def engine_targets(")
+          j = t.index("\n", i) + 1
+          t = t[:j] + '    return ["strata-poly"]\n' + t[j:]
+
+          # 2) stage strata-poly.exe instead of strata.exe
+          old = '    for name in ("strata.exe", "strata_kq.dll"):'
+          new = '    for name in ("strata-poly.exe",):'
+          assert t.count(old) == 1, "staging loop anchor not unique"
+          t = t.replace(old, new)
+
+          old = '        elif name in targets or name == "strata.exe":'
+          new = '        elif name in targets or name == "strata-poly.exe":'
+          assert t.count(old) == 1, "staging fail anchor not unique"
+          t = t.replace(old, new)
+
+          # 3) package with strata-poly.exe as the entrypoint
+          old = '"--src", str(stage), "--backend", "cuda",'
+          new = '"--entrypoint", "strata-poly.exe", "--src", str(stage), "--backend", "cuda",'
+          assert t.count(old) == 1, "package entrypoint anchor not unique"
+          t = t.replace(old, new)
+
+          p.write_text(t)
+          print("patched build_cuda_windows.py for strata-poly")
+          PY
+
+      - name: Build strata-poly engine (CUDA12 sm_60)
+        shell: cmd
         env:
-          BUILD_JOBS: '1'                       # lowest peak memory for native_mmvq.cu
-          OUT: out-q4lite
+          ARCHS: '60'
+          BUILD_JOBS: '2'
+          OUT: out-poly
           COMMIT: ${{ github.sha }}
-          ARCHS: '60'                           # sm_60 only; skips the failing compute_89 unit
-          STRATA_CMAKE_EXTRA: -DSTRATA_GEOMETRY=q4_lite
         run: |
-          $ErrorActionPreference = 'Continue'
-          py -3 tools\packaging\build_cuda_windows.py cuda12 2>&1 | Tee-Object -FilePath build-q4lite.log
-          $rc = $LASTEXITCODE
-          if ($rc -ne 0) {
-            Write-Output "=== build FAILED (exit $rc). Real error lines: ==="
-            Select-String -Path build-q4lite.log -Pattern 'error:','fatal','out of memory','No space left','C[0-9]{4}','nvcc fatal' | Select-Object -First 40 | ForEach-Object { $_.Line }
-          }
-          exit $rc
+          py -3 tools\packaging\build_cuda_windows.py cuda12
 
-      - name: Verify geometry
-        shell: pwsh
+      - name: Locate and verify built package
+        id: locate
+        shell: bash
         run: |
-          $d = Get-ChildItem -Path "out-q4lite" -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
-          if (-not $d) { throw "q4_lite engine package not found" }
-          $exe = Join-Path $d.FullName "strata.exe"
-          $g = (& $exe --geometry 2>$null | Select-Object -First 1).Trim()
-          Write-Output "engine reports --geometry = '$g'"
-          if ($g -ne "q4_lite") { throw "geometry mismatch: expected q4_lite, got '$g'" }
+          EXE=$(find out-poly -type f -name "strata-poly.exe" | head -1)
+          if [ -z "$EXE" ]; then
+            echo "ERROR: strata-poly.exe not found in package"
+            find out-poly -type f | head -40
+            exit 1
+          fi
+          echo "found: $EXE"
+          echo "--- --version ---"
+          "$EXE" --version 2>&1 | head -3
+          echo "--- --help first lines ---"
+          "$EXE" --help 2>&1 | head -4
+          echo "--- package contents ---"
+          DIR=$(dirname "$EXE")
+          ls -la "$DIR" | head -30
+          echo "path=$(dirname "$EXE")" >> "$GITHUB_OUTPUT"
 
-      - name: Upload q4_lite engine
+      - name: Upload engine package
         uses: actions/upload-artifact@v4
         with:
-          name: strata-poly-engine-win-cuda12-sm60-q4lite
-          path: out-q4lite
+          name: strata-poly-engine-win-cuda12-sm60
+          path: out-poly/**
           if-no-files-found: error
           retention-days: 90
-
-      - name: Upload build log (for diagnosis)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-q4lite-log
-          path: build-q4lite.log
-          if-no-files-found: ignore
-          retention-days: 30
