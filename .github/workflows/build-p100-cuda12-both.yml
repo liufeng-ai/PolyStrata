@@ -1,33 +1,47 @@
 # Build the PolyStrata strata-poly engine for Tesla P100 (sm_60) on Windows, entirely in GitHub Actions.
-# Result: ONE artifact containing TWO engines:
-#   flash_next/  -> for Qwen3.8-Flash-Next  (default geometry: n_embd 2560, n_ff 640)
-#   q4_lite/     -> for Qwen4-35B-A3B       (-DSTRATA_GEOMETRY=q4_lite: n_embd 2048, n_ff 512)
+# ONE artifact containing TWO engines:
+#   flash_next/  -> Qwen3.8-Flash-Next (default geometry: n_embd 2560, n_ff 640)
+#   q4_lite/     -> Qwen4-35B-A3B      (-DSTRATA_GEOMETRY=q4_lite: n_embd 2048, n_ff 512)
 #
-# WHY TWO: kCompiledGeometry is a compile-time constant. One binary is compiled for exactly one geometry and
-#          refuses a GGUF of another shape at load. The project itself ships each shape as a separate component.
-#          Both builds below come from the SAME source/commit; only the CMake geometry flag differs.
+# WHY TWO BINARIES: kCompiledGeometry is a compile-time constant. One binary is compiled for exactly one
+#   geometry and refuses a GGUF of another shape at load. Official design: one engine component per shape.
+#
+# WHY MATRIX (two separate jobs): the previous single-job/two-sequential-builds version ran out of resources
+#   during the 2nd build (native_mmvq.cu compiles 8 architectures and is memory/disk heavy). Each matrix job
+#   gets a FRESH windows-2022 runner with the full ~14 GB disk and 7 GB RAM.
+#
+# WHY ARCHS='60;89': only the P100 (sm_60) is targeted, plus sm_89 PTX as a forward-compatible fallback.
+#   The default '60;61;70;75;80;86;120;89' compiles every CUDA file 8 times. Cutting to 2 targets removes
+#   most of the compile load that caused the failure. If you later need other cards, widen this list.
 #
 # HOW TO USE:
-#   1. Put this file at .github/workflows/build-p100-cuda12.yml in your repo.
-#   2. Actions tab -> "Build P100 CUDA12 engine" -> Run workflow.
-#   3. Download the artifact "strata-poly-engine-win-cuda12-sm60-both" (a zip).
-#   4. Inside it: flash_next/ and q4_lite/, each a complete engine (strata.exe + DLLs + manifest).
-#      For Qwen4 copy q4_lite/* over your polystrata-back engine folder (as strata-poly.exe);
-#      the q4_lite/strata.exe --geometry must print "q4_lite".
+#   1. Put this file at .github/workflows/build-p100-cuda12.yml
+#   2. Actions -> "Build P100 CUDA12 engine" -> Run workflow
+#   3. Download artifact "strata-poly-engine-win-cuda12-sm60-both"; it has flash_next/ and q4_lite/.
+#   4. Copy q4_lite/strata.exe over your polystrata-back engine as strata-poly.exe.
+#      Verify: `strata-poly.exe --geometry` prints "q4_lite".
 
 name: Build P100 CUDA12 engine
 
 on:
-  workflow_dispatch:   # manual button only; no scheduled or push triggers
+  workflow_dispatch:
   push:
     tags:
-      - 'p100-build-*'  # optional: pushing a tag like p100-build-1 also starts it
+      - 'p100-build-*'
 
 jobs:
   build:
-    name: strata-poly Windows CUDA 12.9 sm_60 (flash_next + q4_lite)
+    name: strata-poly CUDA12 sm_60 - ${{ matrix.shape }}
     runs-on: windows-2022
-    timeout-minutes: 360   # two full CUDA builds in one job
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false   # let the flash build finish even if q4 fails, so we can compare logs
+      matrix:
+        include:
+          - shape: flash_next
+            cmake_extra: -DSTRATA_GEOMETRY=flash_next
+          - shape: q4_lite
+            cmake_extra: -DSTRATA_GEOMETRY=q4_lite
 
     steps:
       - name: Checkout source
@@ -35,7 +49,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # The packaging script needs cl.exe on PATH and Python 3.10+ (it uses PEP 604 type hints).
       - name: Set up MSVC x64 build environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -75,84 +88,64 @@ jobs:
           ninja --version
           py -3 --version
 
-      # ---------------------------------------------------------------------
-      # Engine A: default flash_next geometry (Qwen3.8-Flash-Next).
-      # ---------------------------------------------------------------------
-      - name: Build engine A - flash_next (Qwen3.8-Flash-Next)
+      - name: Show free disk space
+        shell: pwsh
+        run: Get-PSDrive C | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+
+      - name: Build engine (${{ matrix.shape }})
         shell: cmd
         env:
-          BUILD_JOBS: '4'
+          BUILD_JOBS: '2'                       # lower peak RAM: each nvcc instantiates a big CUDA file
+          OUT: out-${{ matrix.shape }}          # separate output dir per geometry
           COMMIT: ${{ github.sha }}
-          BUILD: build-win-flashnext
-          BUILD_VISION_DIR: build-vision-flashnext-win
-          OUT: out-flashnext
-          STRATA_CMAKE_EXTRA: -DSTRATA_GEOMETRY=flash_next
+          ARCHS: '60;89'                        # P100 native + sm_89 PTX fallback; was 8 architectures
+          STRATA_CMAKE_EXTRA: ${{ matrix.cmake_extra }}
         run: |
           py -3 tools\packaging\build_cuda_windows.py cuda12
 
-      - name: Verify engine A geometry
+      - name: Verify geometry (${{ matrix.shape }})
         shell: pwsh
         run: |
-          $d = Get-ChildItem -Path out-flashnext -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
-          if (-not $d) { throw "flash_next engine package not found" }
+          $d = Get-ChildItem -Path "out-${{ matrix.shape }}" -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
+          if (-not $d) { throw "engine package not found for ${{ matrix.shape }}" }
           $exe = Join-Path $d.FullName "strata.exe"
           $g = (& $exe --geometry 2>$null | Select-Object -First 1).Trim()
-          Write-Output "flash_next engine reports --geometry = '$g'"
-          if ($g -ne "flash_next") { throw "engine A geometry mismatch: expected flash_next, got '$g'" }
+          Write-Output "${{ matrix.shape }} engine reports --geometry = '$g'"
+          if ($g -ne "${{ matrix.shape }}") { throw "geometry mismatch: expected ${{ matrix.shape }}, got '$g'" }
 
-      # ---------------------------------------------------------------------
-      # Engine B: q4_lite geometry (Qwen4-35B-A3B). Same source, different flag.
-      # package_engine.py still labels this component "strata-engine"; that is fine.
-      # The binary itself is q4_lite and refuses Flash-Next GGUFs, by design.
-      # ---------------------------------------------------------------------
-      - name: Build engine B - q4_lite (Qwen4-35B-A3B)
-        shell: cmd
-        env:
-          BUILD_JOBS: '4'
-          COMMIT: ${{ github.sha }}
-          BUILD: build-win-q4lite
-          BUILD_VISION_DIR: build-vision-q4lite-win
-          OUT: out-q4lite
-          STRATA_CMAKE_EXTRA: -DSTRATA_GEOMETRY=q4_lite
-        run: |
-          py -3 tools\packaging\build_cuda_windows.py cuda12
+      - name: Upload engine (${{ matrix.shape }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: eng-${{ matrix.shape }}
+          path: out-${{ matrix.shape }}
+          if-no-files-found: error
+          retention-days: 90
 
-      - name: Verify engine B geometry
+  assemble:
+    name: Assemble both engines into one artifact
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - name: Download both engines
+        uses: actions/download-artifact@v4
+        with:
+          pattern: eng-*
+          path: downloaded
+
+      - name: Stage
         shell: pwsh
         run: |
-          $d = Get-ChildItem -Path out-q4lite -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
-          if (-not $d) { throw "q4_lite engine package not found" }
-          $exe = Join-Path $d.FullName "strata.exe"
-          $g = (& $exe --geometry 2>$null | Select-Object -First 1).Trim()
-          Write-Output "q4_lite engine reports --geometry = '$g'"
-          if ($g -ne "q4_lite") { throw "engine B geometry mismatch: expected q4_lite, got '$g'" }
+          New-Item -ItemType Directory -Force -Path "stage-both\flash_next" | Out-Null
+          New-Item -ItemType Directory -Force -Path "stage-both\q4_lite" | Out-Null
+          Copy-Item -Path "downloaded\eng-flash_next\*" -Destination "stage-both\flash_next" -Recurse -Force
+          Copy-Item -Path "downloaded\eng-q4_lite\*"    -Destination "stage-both\q4_lite"    -Recurse -Force
+          Write-Output "=== staged files ==="
+          Get-ChildItem -Path stage-both -Recurse -File | ForEach-Object { "$($_.FullName)  $($_.Length) bytes" }
 
-      # ---------------------------------------------------------------------
-      # Stage both complete engine packages into one artifact, clearly named.
-      # ---------------------------------------------------------------------
-      - name: Stage both engines
-        id: stage
-        shell: pwsh
-        run: |
-          $a = Get-ChildItem -Path out-flashnext -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
-          $b = Get-ChildItem -Path out-q4lite    -Directory -Filter "*-windows-x86_64-cuda-cuda12" | Select-Object -First 1
-          if (-not $a -or -not $b) { throw "one of the engine packages is missing" }
-
-          $root = "stage-both"
-          New-Item -ItemType Directory -Force -Path "$root\flash_next" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$root\q4_lite" | Out-Null
-          Copy-Item -Path (Join-Path $a.FullName "*") -Destination "$root\flash_next" -Recurse -Force
-          Copy-Item -Path (Join-Path $b.FullName "*") -Destination "$root\q4_lite" -Recurse -Force
-
-          Write-Output "=== staged contents ==="
-          Get-ChildItem -Path $root -Recurse -File | ForEach-Object { "$($_.FullName.Substring((Resolve-Path $root).Path.Length + 1))  $($_.Length) bytes" }
-
-          "path=$root" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Upload engine packages
+      - name: Upload combined engine packages
         uses: actions/upload-artifact@v4
         with:
           name: strata-poly-engine-win-cuda12-sm60-both
-          path: ${{ steps.stage.outputs.path }}
+          path: stage-both
           if-no-files-found: error
           retention-days: 90
